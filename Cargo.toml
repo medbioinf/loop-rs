@@ -21,4 +21,4 @@ parallel = ["dep:rayon"]
 [dev-dependencies]
 ndarray = "0.16.1"
 ndarray-stats = "0.6.0"
-polars = { version = "0.47.1", features = ["ndarray"] }
+polars = { version = "0.50.0", features = ["ndarray"] }
