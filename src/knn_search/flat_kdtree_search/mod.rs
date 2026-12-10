@@ -489,10 +489,21 @@ impl<F: LoopFloat, M: Metric<F>> Ctx<'_, F, M> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::knn_search::kdtree_search::{euclidean, manhattan, KdTreeSearch};
     use metric::Euclidean;
 
     const LAMBDA: u8 = 3;
+
+    fn manhattan(a: &[f64], b: &[f64]) -> f64 {
+        a.iter().zip(b).map(|(x, y)| (x - y).abs()).sum()
+    }
+
+    fn euclidean(a: &[f64], b: &[f64]) -> f64 {
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| (x - y).powi(2))
+            .sum::<f64>()
+            .sqrt()
+    }
 
     fn cows(points: &[Vec<f64>]) -> Vec<Cow<'_, [f64]>> {
         points.iter().map(|p| Cow::Borrowed(p.as_slice())).collect()
@@ -646,8 +657,11 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "kdtree")]
     #[test]
     fn matches_kdtree_search_on_distinct_points() {
+        use crate::knn_search::kdtree_search::{manhattan as manhattan_fn, KdTreeSearch};
+
         let points = (0..400)
             .map(|i| {
                 let x = i as f64;
@@ -659,7 +673,7 @@ mod tests {
             })
             .collect::<Vec<_>>();
         let (pa, ia) = run(&points, Manhattan, 25, 1).unwrap();
-        let (pb, ib) = KdTreeSearch::new(manhattan)
+        let (pb, ib) = KdTreeSearch::new(manhattan_fn)
             .pdists(3, cows(&points), 25, LAMBDA)
             .unwrap();
         assert_eq!(ia, ib);
@@ -668,18 +682,20 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "kdtree")]
     #[test]
-    fn full_pipeline_matches_default_search() {
+    fn full_pipeline_matches_kdtree_search() {
+        use crate::knn_search::kdtree_search::KdTreeSearch;
         let points = random_points(2000, 3);
-        let default = crate::local_outlier_probabilities(&points, 20, 3, None).unwrap();
-        let flat = crate::local_outlier_probabilities(
+        let kd = crate::local_outlier_probabilities(
             &points,
             20,
             3,
-            Some(Box::new(FlatKdTreeSearch::new(Manhattan))),
+            Some(Box::new(KdTreeSearch::default())),
         )
         .unwrap();
-        for (a, b) in default.iter().zip(&flat) {
+        let flat = crate::local_outlier_probabilities(&points, 20, 3, None).unwrap();
+        for (a, b) in kd.iter().zip(&flat) {
             assert!((a - b).abs() < 1e-9, "{a} vs {b}");
         }
     }

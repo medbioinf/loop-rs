@@ -16,7 +16,7 @@ use rayon::prelude::*;
 
 use crate::{
     error::Error,
-    knn_search::{kdtree_search::KdTreeSearch, IsKnnSearch},
+    knn_search::{flat_kdtree_search::FlatKdTreeSearch, IsKnnSearch},
     point_source::PointSource,
 };
 
@@ -52,7 +52,7 @@ where
     S: PointSource<F> + ?Sized,
 {
     // Unwrap the distance function or use the default
-    let knn_search = knn_search.unwrap_or(Box::new(KdTreeSearch::default()));
+    let knn_search = knn_search.unwrap_or(Box::new(FlatKdTreeSearch::default()));
 
     if data.len() == 0 {
         return Err(Error::EmptyInput);

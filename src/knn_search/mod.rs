@@ -1,4 +1,6 @@
 pub mod flat_kdtree_search;
+
+#[cfg(feature = "kdtree")]
 pub mod kdtree_search;
 
 use std::borrow::Cow;

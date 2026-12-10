@@ -14,6 +14,7 @@ pub enum Error {
         "k must be at least 1 and smaller than the number of points, got k={k} for {n} points"
     )]
     InvalidK { k: usize, n: usize },
+    #[cfg(feature = "kdtree")]
     #[error("KDTree error: {0}")]
     KdTreeError(#[from] kdtree::ErrorKind),
     #[error("Could not convert `{0}` to Float.")]
