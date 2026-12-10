@@ -6,3 +6,6 @@ Based on the work of:
 > in David Wai-Lok Cheung; Il-Yeol Song; Wesley W. Chu; Xiaohua Hu & Jimmy Lin, ed.,   
 > 'CIKM' , ACM, , pp. 1649-1652 .  
 
+## Features
+* `rayon`: Enables parallel computation of some steps using the current Rayon thread pool. Pulls in `rayon`  dependency
+* `kdtree`: Adds a slower, more memory hungry KDTree implementation which features a easier way of testing custom distance functions. Pulls in `kdtree`  dependency
