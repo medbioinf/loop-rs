@@ -1,6 +1,8 @@
 use std::borrow::Cow;
 
 use kdtree::KdTree;
+#[cfg(feature = "parallel")]
+use rayon::prelude::*;
 
 use crate::{error::Error, knn_search::IsKnnSearch, LoopFloat};
 

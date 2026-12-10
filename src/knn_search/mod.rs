@@ -1,3 +1,4 @@
+pub mod flat_kdtree_search;
 pub mod kdtree_search;
 
 use std::borrow::Cow;
