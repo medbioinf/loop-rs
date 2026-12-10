@@ -2,6 +2,7 @@
 #![doc = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/README.md"))]
 
 pub mod error;
+pub mod knn_search;
 pub mod point_source;
 
 use std::borrow::Cow;
@@ -9,53 +10,19 @@ use std::fmt::Debug;
 use std::iter::Sum;
 use std::ops::AddAssign;
 
-use kdtree::KdTree;
 use num_traits::{Float, FloatConst};
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
-use crate::{error::Error, point_source::PointSource};
+use crate::{
+    error::Error,
+    knn_search::{kdtree_search::KdTreeSearch, IsKnnSearch},
+    point_source::PointSource,
+};
 
-/// Type alias for distance function
-/// Due to the kdtree implementation we can not return a Error in case the dimensions do not match
-///
-#[allow(type_alias_bounds)]
-pub type DistanceFn<T: Float + FloatConst + AddAssign + Sum + Debug> = fn(&[T], &[T]) -> T;
-
-/// Manhattan distance
-///
-/// # Arguments
-/// * `a` - First point
-/// * `b` - Second point
-///
-pub fn manhattan<T>(a: &[T], b: &[T]) -> T
-where
-    T: Float + FloatConst + AddAssign + Sum + Debug,
-{
-    debug_assert_eq!(a.len(), b.len());
-    a.iter()
-        .zip(b.iter())
-        .map(|(x, y)| (*x - *y).abs())
-        .fold(T::zero(), ::std::ops::Add::add)
-}
-
-/// Euclidean distance
-///
-/// # Arguments
-/// * `a` - First point
-/// * `b` - Second point
-///
-pub fn euclidean<T>(a: &[T], b: &[T]) -> T
-where
-    T: Float + FloatConst + AddAssign + Sum + Debug,
-{
-    debug_assert_eq!(a.len(), b.len());
-    a.iter()
-        .zip(b.iter())
-        .map(|(x, y)| (*x - *y).powi(2))
-        .fold(T::zero(), ::std::ops::Add::add)
-        .sqrt()
-}
+pub trait LoopFloat: Float + FloatConst + AddAssign + Sum + Debug + Send + Sync + Sized {}
+impl LoopFloat for f64 {}
+impl LoopFloat for f32 {}
 
 /// Local Outlier Probability (LoOP) according to
 /// > Kriegel, H.-P.; Kröger, P.; Schubert, E. & Zimek, A. (2009),
@@ -65,7 +32,7 @@ where
 ///
 /// # Arguments
 /// * `data` - Any [`PointSource`], N points of M dimensions each (all points must have the
-///   same dimension). A blanket impl covers `&[R] where R: AsRef<[T]>` (e.g. `&[Vec<T>]`) for free;
+///   same dimension). A blanket impl covers `&[R] where R: AsRef<[T]>` (e.g. `&[Vec<F>]`) for free;
 ///   implement `PointSource` for your own wrapper to support other containers without converting them.
 /// * `k` - Number of nearest neighbors to consider
 /// * `lambda` - Scaling factor for the probabilistic set distance & Probabilistic Local Outlier (PLod)
@@ -75,18 +42,17 @@ where
 /// calculations run on a rayon thread pool. Disabling the feature (`--no-default-features`)
 /// drops the `rayon` dependency entirely and runs both loops sequentially.
 ///
-pub fn local_outlier_probabilities<T, S>(
+pub fn local_outlier_probabilities<F: LoopFloat, S>(
     data: &S,
     k: usize,
     lambda: u8,
-    distance_fn: Option<DistanceFn<T>>,
-) -> Result<Vec<T>, Error>
+    knn_search: Option<Box<dyn IsKnnSearch<F>>>,
+) -> Result<Vec<F>, Error>
 where
-    T: Float + FloatConst + AddAssign + Sum + Debug + Send + Sync,
-    S: PointSource<T> + ?Sized,
+    S: PointSource<F> + ?Sized,
 {
     // Unwrap the distance function or use the default
-    let distance_fn = distance_fn.unwrap_or(manhattan);
+    let knn_search = knn_search.unwrap_or(Box::new(KdTreeSearch::default()));
 
     if data.len() == 0 {
         return Err(Error::EmptyInput);
@@ -96,7 +62,7 @@ where
     // Borrow (or gather) every point once up front
     let points = (0..data.len())
         .map(|idx| data.point(idx))
-        .collect::<Result<Vec<Cow<'_, [T]>>, Error>>()?;
+        .collect::<Result<Vec<Cow<'_, [F]>>, Error>>()?;
 
     for (row, point) in points.iter().enumerate() {
         if point.len() != dim {
@@ -109,88 +75,26 @@ where
     }
 
     // Let's prepare some Floats to work with
-    let k_float = T::from(k).ok_or(Error::CastingError("k".to_string()))?;
-    let lambda_float = T::from(lambda).ok_or(Error::CastingError("lambda".to_string()))?;
-    let two_squared = T::from(2.0).ok_or(Error::CastingError("2.0".to_string()))?;
+    let lambda_float = F::from(lambda).ok_or(Error::CastingError("lambda".to_string()))?;
+    let two_squared = F::from(2.0).ok_or(Error::CastingError("2.0".to_string()))?;
 
-    // Build the KDTree, then for every point derive its probabilistic distance (pdist) and the
-    // indices of its k nearest neighbors in one pass. Distances are only needed transiently to
-    // compute sigma, so we never store a (distance, index) pair per neighbor - only the index
-    // survives, which the PLOF step below needs to look up other points' pdists. The tree and
-    // `points` are both dropped at the end of this block since nothing after it needs the point
-    // coordinates - this matters for `PointSource` impls that had to gather (rather than borrow)
-    // their data, where `points` can be a full extra N*dim copy.
-    // The per-point queries are independent (each only reads the already-built, shared tree), so
-    // with the `parallel` feature they run on a rayon thread pool; results are collected back in
-    // point order either way.
-    let (pdists, neighbor_indices_flat): (Vec<T>, Vec<usize>) = {
-        let mut tree = KdTree::new(dim);
-        for (idx, point) in points.iter().enumerate() {
-            tree.add(point.as_ref(), idx)?;
-        }
-
-        let query = |point_idx: usize, point: &Cow<'_, [T]>| -> Result<(T, Vec<usize>), Error> {
-            // kdtree::nearest includes the point itself, so we query k + 1 and filter it out below
-            let neighbors = tree.nearest(point.as_ref(), k + 1, &distance_fn)?;
-
-            let mut sum_sq = T::zero();
-            let mut indices = Vec::with_capacity(k);
-            for (dist, idx) in neighbors {
-                if *idx == point_idx {
-                    continue;
-                }
-                sum_sq += dist.powi(2);
-                indices.push(*idx);
-            }
-
-            Ok(((sum_sq / k_float).sqrt() * lambda_float, indices))
-        };
-
-        #[cfg(feature = "parallel")]
-        let results = points
-            .par_iter()
-            .enumerate()
-            .map(|(point_idx, point)| query(point_idx, point))
-            .collect::<Result<Vec<_>, Error>>()?;
-        #[cfg(not(feature = "parallel"))]
-        let results = points
-            .iter()
-            .enumerate()
-            .map(|(point_idx, point)| query(point_idx, point))
-            .collect::<Result<Vec<_>, Error>>()?;
-
-        // Each point always has exactly k neighbors (the point itself is always its own nearest
-        // neighbor, so filtering it out of the k + 1 results above always leaves k), so the
-        // per-point index lists can be flattened into one contiguous, fixed-stride buffer instead
-        // of N separately-allocated Vecs - one allocation instead of N, and the k-length rows sit
-        // next to each other in memory for the PLOF pass below.
-        let mut pdists = Vec::with_capacity(results.len());
-        let mut neighbor_indices_flat = Vec::with_capacity(results.len() * k);
-        for (pdist, indices) in results {
-            pdists.push(pdist);
-            neighbor_indices_flat.extend_from_slice(&indices);
-        }
-        (pdists, neighbor_indices_flat)
-    };
-    // Free the (possibly gathered, owned) point coordinates now - only pdists and
-    // neighbor_indices_flat are needed from here on.
-    drop(points);
+    let (pdists, neighbor_indices_flat) = knn_search.pdists(dim, points, k, lambda)?;
 
     // Calculate the Probabilistic Outlier Factor for each point
-    let plof_for = |(indices, pdist): (&[usize], &T)| calc_plof(indices, *pdist, &pdists);
+    let plof_for = |(indices, pdist): (&[usize], &F)| calc_plof(indices, *pdist, &pdists);
 
     #[cfg(feature = "parallel")]
     let plofs = neighbor_indices_flat
         .par_chunks(k)
         .zip(pdists.par_iter())
         .map(plof_for)
-        .collect::<Vec<T>>();
+        .collect::<Vec<F>>();
     #[cfg(not(feature = "parallel"))]
     let plofs = neighbor_indices_flat
         .chunks(k)
         .zip(pdists.iter())
         .map(plof_for)
-        .collect::<Vec<T>>();
+        .collect::<Vec<F>>();
 
     // Aggregate the Probabilistic Outlier Factor (nPLOF)
     let nplof = calc_nplof(&plofs, lambda_float);
@@ -198,8 +102,8 @@ where
     // Calculate the local outlier probability
     let local_outlier_prob = plofs
         .iter()
-        .map(|x| erf_approx(*x / (nplof * two_squared.sqrt())).max(T::zero()))
-        .collect::<Vec<T>>();
+        .map(|x| erf_approx(*x / (nplof * two_squared.sqrt())).max(F::zero()))
+        .collect::<Vec<F>>();
 
     Ok(local_outlier_prob)
 }
@@ -211,14 +115,14 @@ where
 /// * `pdist` - Probabilistic distance of the point
 /// * `pdists` - Probabilistic distance of the points
 ///
-fn calc_plof<T>(neighbor_indices: &[usize], pdist: T, pdists: &[T]) -> T
+fn calc_plof<F>(neighbor_indices: &[usize], pdist: F, pdists: &[F]) -> F
 where
-    T: Float + FloatConst + AddAssign + Sum + Debug,
+    F: LoopFloat,
 {
-    let nn_mean = neighbor_indices.iter().map(|idx| pdists[*idx]).sum::<T>()
-        / T::from(neighbor_indices.len()).unwrap();
+    let nn_mean = neighbor_indices.iter().map(|idx| pdists[*idx]).sum::<F>()
+        / F::from(neighbor_indices.len()).unwrap();
 
-    pdist / nn_mean - T::one()
+    pdist / nn_mean - F::one()
 }
 
 /// Aggregate Probabilistic Outlier Factor (nPLOF)
@@ -226,12 +130,12 @@ where
 /// # Arguments
 /// * `plofs` - Array of PLOF values
 ///
-fn calc_nplof<T>(plofs: &[T], lambda: T) -> T
+fn calc_nplof<F>(plofs: &[F], lambda: F) -> F
 where
-    T: Float + FloatConst + AddAssign + Sum + Debug,
+    F: LoopFloat,
 {
     let plofs_squared_mean =
-        plofs.iter().map(|x| x.powi(2)).sum::<T>() / T::from(plofs.len()).unwrap();
+        plofs.iter().map(|x| x.powi(2)).sum::<F>() / F::from(plofs.len()).unwrap();
 
     lambda * plofs_squared_mean.sqrt()
 }
@@ -244,17 +148,17 @@ where
 /// # Arguments
 /// * `x` - Input value
 ///
-fn erf_approx<T>(x: T) -> T
+fn erf_approx<F>(x: F) -> F
 where
-    T: Float + FloatConst + AddAssign + Sum + Debug,
+    F: LoopFloat,
 {
-    T::one()
-        - T::one()
-            / (T::one()
-                + T::from(0.278393).unwrap() * x
-                + T::from(0.230389).unwrap() * x.powi(2)
-                + T::from(0.000972).unwrap() * x.powi(3)
-                + T::from(0.078108).unwrap() * x.powi(4))
+    F::one()
+        - F::one()
+            / (F::one()
+                + F::from(0.278393).unwrap() * x
+                + F::from(0.230389).unwrap() * x.powi(2)
+                + F::from(0.000972).unwrap() * x.powi(3)
+                + F::from(0.078108).unwrap() * x.powi(4))
             .powi(4)
 }
 
