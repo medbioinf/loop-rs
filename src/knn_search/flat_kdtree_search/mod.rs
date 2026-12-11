@@ -19,7 +19,7 @@ use std::marker::PhantomData;
 use rayon::prelude::*;
 
 use crate::error::Error;
-use crate::knn_search::IsKnnSearch;
+use crate::knn_search::{IsKnnSearch, KnnIndex, NeighborIndices};
 use crate::LoopFloat;
 use metric::{Manhattan, Metric};
 
@@ -80,14 +80,14 @@ where
         points: Vec<Cow<'_, [F]>>,
         k: usize,
         lambda: u8,
-    ) -> Result<(Vec<F>, Vec<usize>), Error> {
+    ) -> Result<(Vec<F>, NeighborIndices), Error> {
         self.pdists_grouped(dim, points, k, lambda, GROUP)
     }
 }
 
 impl<M> FlatKdTreeSearch<M> {
     /// [`IsKnnSearch::pdists`] querying `group` neighbouring points of a leaf together
-    /// (`1..=LEAF`)
+    /// (`1..=LEAF`); picks the index type from the number of points.
     fn pdists_grouped<F>(
         &self,
         dim: usize,
@@ -95,9 +95,33 @@ impl<M> FlatKdTreeSearch<M> {
         k: usize,
         lambda: u8,
         group: usize,
-    ) -> Result<(Vec<F>, Vec<usize>), Error>
+    ) -> Result<(Vec<F>, NeighborIndices), Error>
     where
         F: LoopFloat,
+        M: Metric<F>,
+    {
+        if NeighborIndices::fits_u32(points.len()) {
+            let (pdists, indices) = self.pdists_with::<F, u32>(dim, points, k, lambda, group)?;
+            Ok((pdists, NeighborIndices::U32(indices)))
+        } else {
+            let (pdists, indices) = self.pdists_with::<F, u64>(dim, points, k, lambda, group)?;
+            Ok((pdists, NeighborIndices::U64(indices)))
+        }
+    }
+
+    /// The search with the neighbour index type `I`; the caller guarantees that `I` can address
+    /// all points.
+    fn pdists_with<F, I>(
+        &self,
+        dim: usize,
+        points: Vec<Cow<'_, [F]>>,
+        k: usize,
+        lambda: u8,
+        group: usize,
+    ) -> Result<(Vec<F>, Vec<I>), Error>
+    where
+        F: LoopFloat,
+        I: KnnIndex,
         M: Metric<F>,
     {
         assert!((1..=LEAF).contains(&group));
@@ -128,7 +152,7 @@ impl<M> FlatKdTreeSearch<M> {
         }
         drop(points);
 
-        let tree = FlatTree::new(coords, dim);
+        let tree: FlatTree<F, I> = FlatTree::new(coords, dim);
         let metric = &self.metric;
 
         // Query groups in tree order (spatially coherent) and write every point's neighbours
@@ -136,23 +160,23 @@ impl<M> FlatKdTreeSearch<M> {
         let mut groups = Vec::new();
         collect_groups(0, n, group, &mut groups);
 
-        let mut indices = vec![0usize; n * k];
+        let mut indices = vec![I::default(); n * k];
         let mut tree_pdists = vec![F::zero(); n];
         {
             let rows = SharedSlice::new(&mut indices);
             let pdists = SharedSlice::new(&mut tree_pdists);
-            let run = |state: &mut GroupState<F>, &(lo, hi): &(usize, usize)| {
+            let run = |state: &mut GroupState<F, I>, &(lo, hi): &(usize, usize)| {
                 tree.knn_group(lo, hi, k, metric, state);
                 // SAFETY: groups partition the tree positions and `tree.ids` is a permutation, so
                 // every tree position maps to a distinct input row / pdist slot and no two groups
                 // ever write the same memory.
                 let pdists = unsafe { pdists.range(lo, hi - lo) };
                 for (j, pdist) in pdists.iter_mut().enumerate() {
-                    let row = unsafe { rows.range(tree.ids[lo + j] * k, k) };
+                    let row = unsafe { rows.range(tree.ids[lo + j].to_usize() * k, k) };
                     let mut sum_sq = F::zero();
                     for (slot, (key, idx)) in row.iter_mut().zip(&state.best[j]) {
                         sum_sq += metric.key_to_sq_dist(*key);
-                        *slot = tree.ids[*idx];
+                        *slot = tree.ids[idx.to_usize()];
                     }
                     *pdist = (sum_sq / k_float).sqrt() * lambda_float;
                 }
@@ -174,7 +198,7 @@ impl<M> FlatKdTreeSearch<M> {
 
         let mut pdists = vec![F::zero(); n];
         for (pos, pdist) in tree_pdists.into_iter().enumerate() {
-            pdists[tree.ids[pos]] = pdist;
+            pdists[tree.ids[pos].to_usize()] = pdist;
         }
 
         Ok((pdists, indices))
@@ -224,21 +248,21 @@ impl<'a, E> SharedSlice<'a, E> {
     }
 }
 
-struct FlatTree<F> {
+struct FlatTree<F, I> {
     n: usize,
     dim: usize,
     /// Column-major coordinates in tree order: coordinate `d` of position `i` is `cols[d * n + i]`
     cols: Vec<F>,
     /// Tree position -> input index
-    ids: Vec<usize>,
+    ids: Vec<I>,
     /// Split dimension of the node at each position (only meaningful for inner nodes)
     split_dims: Vec<u16>,
     /// Split value of the node at each position (only meaningful for inner nodes)
     split_vals: Vec<F>,
 }
 
-fn build_rec<F: LoopFloat>(
-    perm: &mut [usize],
+fn build_rec<F: LoopFloat, I: KnnIndex>(
+    perm: &mut [I],
     split_dims: &mut [u16],
     split_vals: &mut [F],
     coords: &[F],
@@ -255,7 +279,7 @@ fn build_rec<F: LoopFloat>(
     for d in 0..dim {
         let (mut lo, mut hi) = (F::infinity(), F::neg_infinity());
         for &p in perm.iter() {
-            let v = coords[p * dim + d];
+            let v = coords[p.to_usize() * dim + d];
             lo = lo.min(v);
             hi = hi.max(v);
         }
@@ -267,10 +291,13 @@ fn build_rec<F: LoopFloat>(
 
     let mid = len / 2;
     perm.select_nth_unstable_by(mid, |a, b| {
-        cmp_floats(coords[a * dim + best_dim], coords[b * dim + best_dim])
+        cmp_floats(
+            coords[a.to_usize() * dim + best_dim],
+            coords[b.to_usize() * dim + best_dim],
+        )
     });
     split_dims[mid] = best_dim as u16;
-    split_vals[mid] = coords[perm[mid] * dim + best_dim];
+    split_vals[mid] = coords[perm[mid].to_usize() * dim + best_dim];
 
     let (pl, pr) = perm.split_at_mut(mid);
     let (dl, dr) = split_dims.split_at_mut(mid);
@@ -282,11 +309,11 @@ fn build_rec<F: LoopFloat>(
     );
 }
 
-impl<F: LoopFloat> FlatTree<F> {
+impl<F: LoopFloat, I: KnnIndex> FlatTree<F, I> {
     /// `coords`: row-major, `n * dim` values
     fn new(coords: Vec<F>, dim: usize) -> Self {
         let n = coords.len() / dim;
-        let mut ids: Vec<usize> = (0..n).collect();
+        let mut ids: Vec<I> = (0..n).map(I::from_usize).collect();
         let mut split_dims = vec![0u16; n];
         let mut split_vals = vec![F::zero(); n];
         build_rec(&mut ids, &mut split_dims, &mut split_vals, &coords, dim);
@@ -294,7 +321,7 @@ impl<F: LoopFloat> FlatTree<F> {
         let mut cols = vec![F::zero(); coords.len()];
         let fill = |(d, col): (usize, &mut [F])| {
             for (dst, id) in col.iter_mut().zip(&ids) {
-                *dst = coords[id * dim + d];
+                *dst = coords[id.to_usize() * dim + d];
             }
         };
         #[cfg(feature = "parallel")]
@@ -320,7 +347,7 @@ impl<F: LoopFloat> FlatTree<F> {
         hi: usize,
         k: usize,
         metric: &M,
-        state: &mut GroupState<F>,
+        state: &mut GroupState<F, I>,
     ) {
         let m = hi - lo;
         let dim = self.dim;
@@ -357,14 +384,14 @@ impl<F: LoopFloat> FlatTree<F> {
     }
 }
 
-struct GroupState<F> {
+struct GroupState<F, I> {
     /// Query points of the group, row-major (`m * dim`)
     qs: Vec<F>,
     /// Bounding box of the group
     bmin: Vec<F>,
     bmax: Vec<F>,
     /// Per query: the best neighbours so far, ascending by key
-    best: Vec<Vec<(F, usize)>>,
+    best: Vec<Vec<(F, I)>>,
     /// Per query: key of the k-th best (infinity while fewer than k are known)
     kth: Vec<F>,
     /// Largest `kth` of the group
@@ -377,7 +404,7 @@ struct GroupState<F> {
     scratch: Vec<F>,
 }
 
-impl<F: LoopFloat> GroupState<F> {
+impl<F: LoopFloat, I> GroupState<F, I> {
     fn new(k: usize, dim: usize) -> Self {
         Self {
             qs: vec![F::zero(); LEAF * dim],
@@ -393,17 +420,17 @@ impl<F: LoopFloat> GroupState<F> {
     }
 }
 
-struct Ctx<'a, F, M> {
-    tree: &'a FlatTree<F>,
+struct Ctx<'a, F, I, M> {
+    tree: &'a FlatTree<F, I>,
     metric: &'a M,
     /// First tree position of the query group and its size
     glo: usize,
     m: usize,
     k: usize,
-    state: &'a mut GroupState<F>,
+    state: &'a mut GroupState<F, I>,
 }
 
-impl<F: LoopFloat, M: Metric<F>> Ctx<'_, F, M> {
+impl<F: LoopFloat, I: KnnIndex, M: Metric<F>> Ctx<'_, F, I, M> {
     /// Evaluate the candidate block `lo..hi` (at most `LEAF` points) for every query of the group
     #[inline(always)]
     fn scan(&mut self, lo: usize, hi: usize) {
@@ -427,7 +454,7 @@ impl<F: LoopFloat, M: Metric<F>> Ctx<'_, F, M> {
                 // `kth` is infinity until k neighbours are known, so this also admits the first k
                 if cand != qpos && *key < st.kth[j] {
                     let pos = best.partition_point(|e| e.0 <= *key);
-                    best.insert(pos, (*key, cand));
+                    best.insert(pos, (*key, I::from_usize(cand)));
                     if best.len() > self.k {
                         best.pop();
                     }
@@ -514,7 +541,7 @@ mod tests {
         metric: M,
         k: usize,
         group: usize,
-    ) -> Result<(Vec<f64>, Vec<usize>), Error> {
+    ) -> Result<(Vec<f64>, NeighborIndices), Error> {
         FlatKdTreeSearch::new(metric).pdists_grouped(
             points[0].len(),
             cows(points),
@@ -568,7 +595,7 @@ mod tests {
     fn check(
         points: &[Vec<f64>],
         k: usize,
-        (pdists, indices): &(Vec<f64>, Vec<usize>),
+        (pdists, indices): &(Vec<f64>, NeighborIndices),
         dist: fn(&[f64], &[f64]) -> f64,
     ) {
         let n = points.len();
@@ -588,8 +615,8 @@ mod tests {
             );
 
             // The returned indices must be k distinct non-self points whose distances add up
-            let row = &indices[i * k..(i + 1) * k];
-            let mut seen = row.to_vec();
+            let row: Vec<usize> = (i * k..(i + 1) * k).map(|pos| indices.get(pos)).collect();
+            let mut seen = row.clone();
             seen.sort_unstable();
             seen.dedup();
             assert_eq!(seen.len(), k, "point {i}: duplicate neighbours");
@@ -700,8 +727,31 @@ mod tests {
         }
     }
 
+    #[test]
+    fn index_types_give_identical_results() {
+        let points = tied_points(500, 4);
+        let search = FlatKdTreeSearch::new(Manhattan);
+        let (p32, i32s) = search
+            .pdists_with::<f64, u32>(4, cows(&points), 12, LAMBDA, 1)
+            .unwrap();
+        let (p64, i64s) = search
+            .pdists_with::<f64, u64>(4, cows(&points), 12, LAMBDA, 1)
+            .unwrap();
+        assert_eq!(p32, p64);
+        assert!(i32s.iter().zip(&i64s).all(|(a, b)| *a as u64 == *b));
+    }
+
+    #[test]
+    fn picks_u32_for_realistic_sizes() {
+        let points = tied_points(100, 3);
+        let (_, indices) = run(&points, Manhattan, 5, 1).unwrap();
+        assert!(matches!(indices, NeighborIndices::U32(_)));
+        assert!(NeighborIndices::fits_u32(u32::MAX as usize));
+        assert!(!NeighborIndices::fits_u32(u32::MAX as usize + 1));
+    }
+
     /// Every inner node splits its range along `split_dims`: left <= split <= right
-    fn check_range(tree: &FlatTree<f64>, lo: usize, hi: usize) {
+    fn check_range(tree: &FlatTree<f64, u32>, lo: usize, hi: usize) {
         let len = hi - lo;
         if len <= LEAF {
             return;
@@ -722,14 +772,14 @@ mod tests {
         let (n, dim) = (300_000, 4);
         let points = random_points(n, dim);
         let coords: Vec<f64> = points.iter().flatten().copied().collect();
-        let tree = FlatTree::new(coords, dim);
+        let tree: FlatTree<f64, u32> = FlatTree::new(coords, dim);
 
         let mut seen = tree.ids.clone();
         seen.sort_unstable();
-        assert!(seen.iter().enumerate().all(|(i, id)| i == *id));
+        assert!(seen.iter().enumerate().all(|(i, id)| i == id.to_usize()));
         for (pos, id) in tree.ids.iter().enumerate() {
             for d in 0..dim {
-                assert_eq!(tree.cols[d * n + pos], points[*id][d]);
+                assert_eq!(tree.cols[d * n + pos], points[id.to_usize()][d]);
             }
         }
         check_range(&tree, 0, n);

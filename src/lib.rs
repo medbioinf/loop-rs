@@ -16,7 +16,7 @@ use rayon::prelude::*;
 
 use crate::{
     error::Error,
-    knn_search::{flat_kdtree_search::FlatKdTreeSearch, IsKnnSearch},
+    knn_search::{flat_kdtree_search::FlatKdTreeSearch, IsKnnSearch, KnnIndex, NeighborIndices},
     point_source::PointSource,
 };
 
@@ -81,20 +81,10 @@ where
     let (pdists, neighbor_indices_flat) = knn_search.pdists(dim, points, k, lambda)?;
 
     // Calculate the Probabilistic Outlier Factor for each point
-    let plof_for = |(indices, pdist): (&[usize], &F)| calc_plof(indices, *pdist, &pdists);
-
-    #[cfg(feature = "parallel")]
-    let plofs = neighbor_indices_flat
-        .par_chunks(k)
-        .zip(pdists.par_iter())
-        .map(plof_for)
-        .collect::<Vec<F>>();
-    #[cfg(not(feature = "parallel"))]
-    let plofs = neighbor_indices_flat
-        .chunks(k)
-        .zip(pdists.iter())
-        .map(plof_for)
-        .collect::<Vec<F>>();
+    let plofs = match &neighbor_indices_flat {
+        NeighborIndices::U32(indices) => calc_plofs(indices, &pdists, k),
+        NeighborIndices::U64(indices) => calc_plofs(indices, &pdists, k),
+    };
 
     // Aggregate the Probabilistic Outlier Factor (nPLOF)
     let nplof = calc_nplof(&plofs, lambda_float);
@@ -108,6 +98,34 @@ where
     Ok(local_outlier_prob)
 }
 
+/// Probabilistic Outlier Factor (PLOF) for every point
+///
+/// # Arguments
+/// * `neighbor_indices` - Indices of the k nearest neighbors of every point, `k` per point
+/// * `pdists` - Probabilistic distance of every point
+/// * `k` - Number of neighbors per point
+///
+fn calc_plofs<F, I>(neighbor_indices: &[I], pdists: &[F], k: usize) -> Vec<F>
+where
+    F: LoopFloat,
+    I: KnnIndex,
+{
+    let plof_for = |(indices, pdist): (&[I], &F)| calc_plof(indices, *pdist, pdists);
+
+    #[cfg(feature = "parallel")]
+    return neighbor_indices
+        .par_chunks(k)
+        .zip(pdists.par_iter())
+        .map(plof_for)
+        .collect::<Vec<F>>();
+    #[cfg(not(feature = "parallel"))]
+    return neighbor_indices
+        .chunks(k)
+        .zip(pdists.iter())
+        .map(plof_for)
+        .collect::<Vec<F>>();
+}
+
 /// Probabilistic Outlier Factor (PLOF) for a point
 ///
 /// # Arguments
@@ -115,11 +133,15 @@ where
 /// * `pdist` - Probabilistic distance of the point
 /// * `pdists` - Probabilistic distance of the points
 ///
-fn calc_plof<F>(neighbor_indices: &[usize], pdist: F, pdists: &[F]) -> F
+fn calc_plof<F, I>(neighbor_indices: &[I], pdist: F, pdists: &[F]) -> F
 where
     F: LoopFloat,
+    I: KnnIndex,
 {
-    let nn_mean = neighbor_indices.iter().map(|idx| pdists[*idx]).sum::<F>()
+    let nn_mean = neighbor_indices
+        .iter()
+        .map(|idx| pdists[idx.to_usize()])
+        .sum::<F>()
         / F::from(neighbor_indices.len()).unwrap();
 
     pdist / nn_mean - F::one()

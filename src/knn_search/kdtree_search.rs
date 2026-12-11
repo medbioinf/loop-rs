@@ -4,7 +4,11 @@ use kdtree::KdTree;
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
-use crate::{error::Error, knn_search::IsKnnSearch, LoopFloat};
+use crate::{
+    error::Error,
+    knn_search::{IsKnnSearch, KnnIndex, NeighborIndices},
+    LoopFloat,
+};
 
 /// Type alias for distance function
 /// Due to the kdtree implementation we can not return a Error in case the dimensions do not match
@@ -64,7 +68,7 @@ where
         points: Vec<Cow<'_, [F]>>,
         k: usize,
         lambda: u8,
-    ) -> Result<(Vec<F>, Vec<usize>), Error> {
+    ) -> Result<(Vec<F>, NeighborIndices), Error> {
         let k_float = F::from(k)
             .ok_or_else(|| Error::CastingError(format!("Could not convert `{}` to Float.", k)))?;
         let lamdba_float = F::from(lambda).ok_or_else(|| {
@@ -121,14 +125,25 @@ where
         // per-point index lists can be flattened into one contiguous, fixed-stride buffer instead
         // of N separately-allocated Vecs - one allocation instead of N, and the k-length rows sit
         // next to each other in memory for the PLOF pass later.
-        let mut pdists = Vec::with_capacity(results.len());
-        let mut neighbor_indices_flat = Vec::with_capacity(results.len() * k);
-        for (pdist, indices) in results {
-            pdists.push(pdist);
-            neighbor_indices_flat.extend_from_slice(&indices);
+        if NeighborIndices::fits_u32(results.len()) {
+            let (pdists, indices) = flatten::<F, u32>(results, k);
+            Ok((pdists, NeighborIndices::U32(indices)))
+        } else {
+            let (pdists, indices) = flatten::<F, u64>(results, k);
+            Ok((pdists, NeighborIndices::U64(indices)))
         }
-        Ok((pdists, neighbor_indices_flat))
     }
+}
+
+/// Split the per-point results into the pdists and one flat index buffer of type `I`
+fn flatten<F, I: KnnIndex>(results: Vec<(F, Vec<usize>)>, k: usize) -> (Vec<F>, Vec<I>) {
+    let mut pdists = Vec::with_capacity(results.len());
+    let mut indices = Vec::with_capacity(results.len() * k);
+    for (pdist, row) in results {
+        pdists.push(pdist);
+        indices.extend(row.into_iter().map(I::from_usize));
+    }
+    (pdists, indices)
 }
 
 impl<F> Default for KdTreeSearch<F>
