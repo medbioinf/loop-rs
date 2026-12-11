@@ -76,7 +76,6 @@ where
 
     // Let's prepare some Floats to work with
     let lambda_float = F::from(lambda).ok_or(Error::CastingError("lambda".to_string()))?;
-    let two_squared = F::from(2.0).ok_or(Error::CastingError("2.0".to_string()))?;
 
     let (pdists, neighbor_indices_flat) = knn_search.pdists(dim, points, k, lambda)?;
 
@@ -92,7 +91,7 @@ where
     // Calculate the local outlier probability
     let local_outlier_prob = plofs
         .iter()
-        .map(|x| erf_approx(*x / (nplof * two_squared.sqrt())).max(F::zero()))
+        .map(|x| erf_approx(*x / (nplof * F::SQRT_2())).max(F::zero()))
         .collect::<Vec<F>>();
 
     Ok(local_outlier_prob)
